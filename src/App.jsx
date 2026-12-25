@@ -3,6 +3,8 @@ import Sidebar, { NAV_ITEMS } from './components/Sidebar.jsx';
 import SubjectModal from './components/SubjectModal.jsx';
 import ConfirmDialog from './components/ConfirmDialog.jsx';
 import Toast from './components/Toast.jsx';
+import AuthModal from './components/AuthModal.jsx';
+import MigrationModal from './components/MigrationModal.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Subjects from './pages/Subjects.jsx';
 import Calculator from './pages/Calculator.jsx';
@@ -17,6 +19,18 @@ import {
   saveToStorage,
 } from './utils/storage.js';
 import { getSampleSubjects } from './data/sampleSubjects.js';
+import { useAuth } from './context/AuthContext.jsx';
+import {
+  batchReplaceSubjects,
+  createOrRestoreSubject,
+  deleteSubjectDoc,
+  ensureUserDoc,
+  fetchSubjectsOnce,
+  saveUserTarget,
+  subscribeSubjects,
+  subscribeUserSettings,
+  updateSubjectDoc,
+} from './services/firestoreService.js';
 
 const VALID_PAGES = new Set(NAV_ITEMS.map((item) => item.id));
 
@@ -26,7 +40,7 @@ function readInitialPage() {
   return VALID_PAGES.has(hash) ? hash : 'dashboard';
 }
 
-function readInitialState() {
+function readInitialLocalState() {
   const saved = loadFromStorage();
   if (saved) return saved;
   const seeded = {
@@ -39,7 +53,12 @@ function readInitialState() {
 }
 
 export default function App() {
-  const [state, setState] = useState(readInitialState);
+  const { user, authLoading, isConfigured, signOut } = useAuth();
+
+  const [localState, setLocalState] = useState(readInitialLocalState);
+  const [cloudState, setCloudState] = useState({ version: 1, target: 75, subjects: [] });
+  const [syncStatus, setSyncStatus] = useState('local'); // 'local' | 'syncing' | 'synced' | 'error'
+
   const [activePage, setActivePage] = useState(readInitialPage);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [calcSelection, setCalcSelection] = useState('overall');
@@ -56,13 +75,112 @@ export default function App() {
   });
 
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [migrationState, setMigrationState] = useState({
+    open: false,
+    migrating: false,
+  });
+
+  const promptedMigrationUidRef = useRef(new Set());
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
 
-  // Persist to LocalStorage whenever state changes
+  const isCloudMode = Boolean(user && isConfigured);
+  const activeState = isCloudMode ? cloudState : localState;
+
+  const showToast = useCallback((message, type = 'info', onUndo = null) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setToast({ message, type, onUndo });
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+    }, onUndo ? 5500 : 3200);
+  }, []);
+
   useEffect(() => {
-    saveToStorage(state);
-  }, [state]);
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Persist guest mode changes to LocalStorage
+  useEffect(() => {
+    saveToStorage(localState);
+  }, [localState]);
+
+  // Connect to Cloud Firestore when user is authenticated
+  useEffect(() => {
+    if (!isCloudMode || !user) {
+      setSyncStatus('local');
+      setMigrationState({ open: false, migrating: false });
+      return undefined;
+    }
+
+    let cancelled = false;
+    setSyncStatus('syncing');
+
+    // Subscribe to user settings (target %) and subjects collection in real time
+    const unsubSettings = subscribeUserSettings(
+      user.uid,
+      (res) => {
+        if (cancelled) return;
+        setCloudState((prev) => ({ ...prev, target: res.target }));
+        setSyncStatus('synced');
+      },
+      (err) => {
+        if (cancelled) return;
+        console.error('Firestore settings sync error:', err);
+        setSyncStatus('error');
+        showToast('Could not sync settings with Cloud Firestore.', 'warning');
+      }
+    );
+
+    const unsubSubjects = subscribeSubjects(
+      user.uid,
+      (subjects) => {
+        if (cancelled) return;
+        setCloudState((prev) => ({ ...prev, subjects }));
+        setSyncStatus('synced');
+      },
+      (err) => {
+        if (cancelled) return;
+        console.error('Firestore subjects sync error:', err);
+        setSyncStatus('error');
+        showToast('Could not sync subjects with Cloud Firestore.', 'warning');
+      }
+    );
+
+    // Ensure user profile doc exists and check for first-time local data import
+    (async () => {
+      try {
+        await ensureUserDoc(user, 75);
+        if (cancelled) return;
+
+        if (!promptedMigrationUidRef.current.has(user.uid)) {
+          const existingSubjects = await fetchSubjectsOnce(user.uid);
+          if (cancelled) return;
+          const savedLocal = loadFromStorage();
+          if (existingSubjects.length === 0 && savedLocal && savedLocal.subjects.length > 0) {
+            promptedMigrationUidRef.current.add(user.uid);
+            setMigrationState({ open: true, migrating: false });
+          } else {
+            promptedMigrationUidRef.current.add(user.uid);
+          }
+        }
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Firestore initialization error:', err);
+        setSyncStatus('error');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubSettings();
+      unsubSubjects();
+    };
+  }, [isCloudMode, user, showToast]);
 
   // Keep URL hash synced with active page
   useEffect(() => {
@@ -81,25 +199,9 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const showToast = useCallback((message, type = 'info', onUndo = null) => {
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-    }
-    setToast({ message, type, onUndo });
-    toastTimerRef.current = setTimeout(() => {
-      setToast(null);
-    }, onUndo ? 5500 : 3200);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    };
-  }, []);
-
   const summary = useMemo(
-    () => calculateOverallMetrics(state.subjects, state.target),
-    [state.subjects, state.target]
+    () => calculateOverallMetrics(activeState.subjects, activeState.target),
+    [activeState.subjects, activeState.target]
   );
 
   const handleNavigate = useCallback((pageId) => {
@@ -109,12 +211,30 @@ export default function App() {
     }
   }, []);
 
-  const handleTargetChange = useCallback((nextTarget) => {
-    setState((prev) => ({
-      ...prev,
-      target: clampTarget(nextTarget),
-    }));
-  }, []);
+  const handleTargetChange = useCallback(
+    async (nextTarget) => {
+      const clamped = clampTarget(nextTarget);
+      if (isCloudMode && user) {
+        setCloudState((prev) => ({ ...prev, target: clamped }));
+        try {
+          setSyncStatus('syncing');
+          await saveUserTarget(user.uid, clamped, user);
+          setSyncStatus('synced');
+        } catch (err) {
+          console.error('Target update failed:', err);
+          setSyncStatus('error');
+          showToast('Failed to save target to cloud.', 'warning');
+        }
+        return;
+      }
+
+      setLocalState((prev) => ({
+        ...prev,
+        target: clamped,
+      }));
+    },
+    [isCloudMode, user, showToast]
+  );
 
   const handleOpenAddModal = useCallback(() => {
     setSubjectModal({ open: true, mode: 'add', subject: null });
@@ -125,10 +245,35 @@ export default function App() {
   }, []);
 
   const handleSaveSubject = useCallback(
-    (normalized, editingId) => {
+    async (normalized, editingId) => {
       const now = new Date().toISOString();
+
+      if (isCloudMode && user) {
+        try {
+          setSyncStatus('syncing');
+          if (editingId) {
+            await updateSubjectDoc(user.uid, editingId, normalized);
+            showToast(`Updated "${normalized.name}".`, 'success');
+          } else {
+            const newSubject = {
+              id: createId(),
+              ...normalized,
+              updatedAt: now,
+            };
+            await createOrRestoreSubject(user.uid, newSubject);
+            showToast(`Added "${normalized.name}".`, 'success');
+          }
+          setSyncStatus('synced');
+        } catch (err) {
+          console.error('Save subject failed:', err);
+          setSyncStatus('error');
+          showToast('Could not save subject to Cloud Firestore.', 'warning');
+        }
+        return;
+      }
+
       if (editingId) {
-        setState((prev) => ({
+        setLocalState((prev) => ({
           ...prev,
           subjects: prev.subjects.map((s) =>
             s.id === editingId ? { ...s, ...normalized, updatedAt: now } : s
@@ -141,41 +286,89 @@ export default function App() {
           ...normalized,
           updatedAt: now,
         };
-        setState((prev) => ({
+        setLocalState((prev) => ({
           ...prev,
           subjects: [...prev.subjects, newSubject],
         }));
         showToast(`Added "${normalized.name}".`, 'success');
       }
     },
-    [showToast]
+    [isCloudMode, user, showToast]
   );
 
   const handleRequestDelete = useCallback((subject) => {
     setDeleteDialog({ open: true, subject });
   }, []);
 
-  const handleConfirmDelete = useCallback(() => {
+  const handleConfirmDelete = useCallback(async () => {
     const targetSubj = deleteDialog.subject;
     if (!targetSubj) return;
-    const prevSubjects = state.subjects;
-    setState((prev) => ({
+    setDeleteDialog({ open: false, subject: null });
+
+    if (isCloudMode && user) {
+      try {
+        setSyncStatus('syncing');
+        await deleteSubjectDoc(user.uid, targetSubj.id);
+        setSyncStatus('synced');
+        showToast(`Deleted "${targetSubj.name}".`, 'info', async () => {
+          try {
+            await createOrRestoreSubject(user.uid, targetSubj);
+          } catch (err) {
+            console.error('Undo delete failed:', err);
+            showToast('Could not restore subject.', 'warning');
+          }
+        });
+      } catch (err) {
+        console.error('Delete subject failed:', err);
+        setSyncStatus('error');
+        showToast('Could not delete subject from Cloud Firestore.', 'warning');
+      }
+      return;
+    }
+
+    const prevSubjects = localState.subjects;
+    setLocalState((prev) => ({
       ...prev,
       subjects: prev.subjects.filter((s) => s.id !== targetSubj.id),
     }));
-    setDeleteDialog({ open: false, subject: null });
     showToast(`Deleted "${targetSubj.name}".`, 'info', () => {
-      setState((prev) => ({ ...prev, subjects: prevSubjects }));
+      setLocalState((prev) => ({ ...prev, subjects: prevSubjects }));
     });
-  }, [deleteDialog.subject, state.subjects, showToast]);
+  }, [deleteDialog.subject, isCloudMode, user, localState.subjects, showToast]);
 
   const handleMarkPresent = useCallback(
-    (subjectId) => {
-      const prevSubjects = state.subjects;
-      const found = prevSubjects.find((s) => s.id === subjectId);
+    async (subjectId) => {
+      const found = activeState.subjects.find((s) => s.id === subjectId);
       if (!found) return;
 
-      setState((prev) => ({
+      if (isCloudMode && user) {
+        const previousSnapshot = { ...found };
+        try {
+          setSyncStatus('syncing');
+          await updateSubjectDoc(user.uid, subjectId, {
+            ...found,
+            conducted: found.conducted + 1,
+            attended: found.attended + 1,
+          });
+          setSyncStatus('synced');
+          showToast(`Marked Present in ${found.name}.`, 'success', async () => {
+            try {
+              await updateSubjectDoc(user.uid, subjectId, previousSnapshot);
+            } catch (err) {
+              console.error('Undo failed:', err);
+              showToast('Could not undo last change.', 'warning');
+            }
+          });
+        } catch (err) {
+          console.error('Mark present failed:', err);
+          setSyncStatus('error');
+          showToast('Failed to update attendance in cloud.', 'warning');
+        }
+        return;
+      }
+
+      const prevSubjects = localState.subjects;
+      setLocalState((prev) => ({
         ...prev,
         subjects: prev.subjects.map((s) =>
           s.id === subjectId
@@ -189,19 +382,44 @@ export default function App() {
         ),
       }));
       showToast(`Marked Present in ${found.name}.`, 'success', () => {
-        setState((prev) => ({ ...prev, subjects: prevSubjects }));
+        setLocalState((prev) => ({ ...prev, subjects: prevSubjects }));
       });
     },
-    [state.subjects, showToast]
+    [activeState.subjects, isCloudMode, user, localState.subjects, showToast]
   );
 
   const handleMarkAbsent = useCallback(
-    (subjectId) => {
-      const prevSubjects = state.subjects;
-      const found = prevSubjects.find((s) => s.id === subjectId);
+    async (subjectId) => {
+      const found = activeState.subjects.find((s) => s.id === subjectId);
       if (!found) return;
 
-      setState((prev) => ({
+      if (isCloudMode && user) {
+        const previousSnapshot = { ...found };
+        try {
+          setSyncStatus('syncing');
+          await updateSubjectDoc(user.uid, subjectId, {
+            ...found,
+            conducted: found.conducted + 1,
+          });
+          setSyncStatus('synced');
+          showToast(`Marked Absent in ${found.name}.`, 'warning', async () => {
+            try {
+              await updateSubjectDoc(user.uid, subjectId, previousSnapshot);
+            } catch (err) {
+              console.error('Undo failed:', err);
+              showToast('Could not undo last change.', 'warning');
+            }
+          });
+        } catch (err) {
+          console.error('Mark absent failed:', err);
+          setSyncStatus('error');
+          showToast('Failed to update attendance in cloud.', 'warning');
+        }
+        return;
+      }
+
+      const prevSubjects = localState.subjects;
+      setLocalState((prev) => ({
         ...prev,
         subjects: prev.subjects.map((s) =>
           s.id === subjectId
@@ -214,10 +432,10 @@ export default function App() {
         ),
       }));
       showToast(`Marked Absent in ${found.name}.`, 'warning', () => {
-        setState((prev) => ({ ...prev, subjects: prevSubjects }));
+        setLocalState((prev) => ({ ...prev, subjects: prevSubjects }));
       });
     },
-    [state.subjects, showToast]
+    [activeState.subjects, isCloudMode, user, localState.subjects, showToast]
   );
 
   const handleOpenCalculator = useCallback(
@@ -228,21 +446,53 @@ export default function App() {
     [handleNavigate]
   );
 
-  const handleLoadSample = useCallback(() => {
-    setState({
+  const handleLoadSample = useCallback(async () => {
+    const samples = getSampleSubjects();
+    if (isCloudMode && user) {
+      try {
+        setSyncStatus('syncing');
+        await batchReplaceSubjects(user.uid, samples, 75, user);
+        setSyncStatus('synced');
+        showToast('Loaded sample semester subjects to your account.', 'success');
+      } catch (err) {
+        console.error('Load sample failed:', err);
+        setSyncStatus('error');
+        showToast('Could not load sample subjects to cloud.', 'warning');
+      }
+      return;
+    }
+
+    setLocalState({
       version: 1,
       target: 75,
-      subjects: getSampleSubjects(),
+      subjects: samples,
     });
     showToast('Loaded sample semester subjects.', 'success');
-  }, [showToast]);
+  }, [isCloudMode, user, showToast]);
 
   const handleExport = useCallback(() => {
-    exportBackupJson(state);
+    exportBackupJson(activeState);
     showToast('Backup exported as JSON.', 'success');
-  }, [state, showToast]);
+  }, [activeState, showToast]);
 
-  const handleConfirmReset = useCallback(() => {
+  const handleConfirmReset = useCallback(async () => {
+    setResetDialogOpen(false);
+    setCalcSelection('overall');
+
+    if (isCloudMode && user) {
+      try {
+        setSyncStatus('syncing');
+        await batchReplaceSubjects(user.uid, [], 75, user);
+        setSyncStatus('synced');
+        showToast('All cloud attendance data has been reset.', 'info');
+      } catch (err) {
+        console.error('Cloud reset failed:', err);
+        setSyncStatus('error');
+        showToast('Could not reset cloud data.', 'warning');
+      }
+      return;
+    }
+
     clearStorage();
     const blankState = {
       version: 1,
@@ -250,11 +500,49 @@ export default function App() {
       subjects: [],
     };
     saveToStorage(blankState);
-    setState(blankState);
-    setResetDialogOpen(false);
-    setCalcSelection('overall');
+    setLocalState(blankState);
     showToast('All attendance data has been reset.', 'info');
-  }, [showToast]);
+  }, [isCloudMode, user, showToast]);
+
+  const handleImportLocalToCloud = useCallback(async () => {
+    if (!user) return;
+    setMigrationState({ open: true, migrating: true });
+    try {
+      const savedLocal = loadFromStorage() || localState;
+      await batchReplaceSubjects(user.uid, savedLocal.subjects, savedLocal.target, user);
+      setMigrationState({ open: false, migrating: false });
+      showToast(
+        `Imported ${savedLocal.subjects.length} subject${savedLocal.subjects.length === 1 ? '' : 's'} to your cloud account.`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Migration failed:', err);
+      setMigrationState({ open: true, migrating: false });
+      showToast('Failed to import local data. Please try again.', 'warning');
+    }
+  }, [user, localState, showToast]);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await signOut();
+      setCloudState({ version: 1, target: 75, subjects: [] });
+      showToast('Signed out. Switched back to Guest Mode.', 'info');
+    } catch (err) {
+      console.error('Sign out failed:', err);
+      showToast('Could not sign out. Please try again.', 'warning');
+    }
+  }, [signOut, showToast]);
+
+  const handleAuthSuccess = useCallback(
+    (signedInUser, actionType) => {
+      const label = signedInUser?.displayName || signedInUser?.email || 'your account';
+      showToast(
+        actionType === 'signup' ? `Welcome, ${label}!` : `Signed in as ${label}.`,
+        'success'
+      );
+    },
+    [showToast]
+  );
 
   return (
     <div className="min-h-screen text-slate-100">
@@ -262,12 +550,18 @@ export default function App() {
         activePage={activePage}
         onNavigate={handleNavigate}
         alertCount={summary.counts.belowTarget}
-        target={state.target}
+        target={activeState.target}
         subjectCount={summary.counts.total}
         mobileMenuOpen={mobileMenuOpen}
         setMobileMenuOpen={setMobileMenuOpen}
         onExport={handleExport}
         onResetClick={() => setResetDialogOpen(true)}
+        user={user}
+        authLoading={authLoading}
+        syncStatus={syncStatus}
+        isFirebaseConfigured={isConfigured}
+        onSignInClick={() => setAuthModalOpen(true)}
+        onSignOutClick={handleSignOut}
       />
 
       {/* Main Content Area */}
@@ -276,7 +570,7 @@ export default function App() {
           {activePage === 'dashboard' && (
             <Dashboard
               summary={summary}
-              target={state.target}
+              target={activeState.target}
               onTargetChange={handleTargetChange}
               onAddSubject={handleOpenAddModal}
               onEditSubject={handleOpenEditModal}
@@ -291,7 +585,7 @@ export default function App() {
           {activePage === 'subjects' && (
             <Subjects
               summary={summary}
-              target={state.target}
+              target={activeState.target}
               onTargetChange={handleTargetChange}
               onAddSubject={handleOpenAddModal}
               onEditSubject={handleOpenEditModal}
@@ -306,7 +600,7 @@ export default function App() {
           {activePage === 'calculator' && (
             <Calculator
               summary={summary}
-              target={state.target}
+              target={activeState.target}
               onTargetChange={handleTargetChange}
               initialSelection={calcSelection}
             />
@@ -315,7 +609,7 @@ export default function App() {
           {activePage === 'analytics' && (
             <Analytics
               summary={summary}
-              target={state.target}
+              target={activeState.target}
               onTargetChange={handleTargetChange}
               onAddSubject={handleOpenAddModal}
               onLoadSample={handleLoadSample}
@@ -325,18 +619,25 @@ export default function App() {
           {activePage === 'alerts' && (
             <Alerts
               summary={summary}
-              target={state.target}
+              target={activeState.target}
               onTargetChange={handleTargetChange}
               onOpenCalculator={handleOpenCalculator}
               onAddSubject={handleOpenAddModal}
               onLoadSample={handleLoadSample}
               onExport={handleExport}
               onResetClick={() => setResetDialogOpen(true)}
+              isCloudMode={isCloudMode}
+              userEmail={user?.email || ''}
+              onSignInClick={() => setAuthModalOpen(true)}
+              isFirebaseConfigured={isConfigured}
             />
           )}
 
           <footer className="mt-12 pt-5 border-t border-white/5 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-            <p>AttendWise – Smart Attendance Manager • Saved locally in your browser</p>
+            <p>
+              AttendWise – Smart Attendance Manager •{' '}
+              {isCloudMode ? 'Synced with Cloud Firestore' : 'Saved locally in your browser'}
+            </p>
             <p>Attendance Margin Calculator (#31)</p>
           </footer>
         </div>
@@ -347,8 +648,8 @@ export default function App() {
         open={subjectModal.open}
         mode={subjectModal.mode}
         initialSubject={subjectModal.subject}
-        existingSubjects={state.subjects}
-        target={state.target}
+        existingSubjects={activeState.subjects}
+        target={activeState.target}
         onSave={handleSaveSubject}
         onClose={() => setSubjectModal({ open: false, mode: 'add', subject: null })}
       />
@@ -370,11 +671,30 @@ export default function App() {
       <ConfirmDialog
         open={resetDialogOpen}
         title="Reset All Attendance Data?"
-        message="This will permanently clear all subjects, class records, and custom target settings stored in your browser's LocalStorage. Export a JSON backup first if you want to keep a copy."
+        message={
+          isCloudMode
+            ? 'This will permanently clear all subjects and reset your target to 75% in your Cloud Firestore account. Export a JSON backup first if you want to keep a copy.'
+            : "This will permanently clear all subjects, class records, and custom target settings stored in your browser's LocalStorage. Export a JSON backup first if you want to keep a copy."
+        }
         confirmLabel="Yes, Reset Everything"
         variant="danger"
         onConfirm={handleConfirmReset}
         onCancel={() => setResetDialogOpen(false)}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={handleAuthSuccess}
+      />
+
+      <MigrationModal
+        open={migrationState.open}
+        localCount={localState.subjects.length}
+        localTarget={localState.target}
+        migrating={migrationState.migrating}
+        onImport={handleImportLocalToCloud}
+        onSkip={() => setMigrationState({ open: false, migrating: false })}
       />
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />

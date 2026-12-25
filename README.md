@@ -101,6 +101,23 @@ npm run build
 npm run preview
 ```
 
-## Environment Configuration
+## Environment Configuration & Firebase Sync
 
-No environment variables, API keys, or backend services are required — AttendWise runs entirely in the browser using LocalStorage.
+AttendWise works out of the box in **Guest Mode** using browser `LocalStorage`. To enable **Firebase Authentication** (Google Sign-In & Email/Password) and **Cloud Firestore** multi-device sync:
+
+1. Copy `.env.example` to `.env` and fill in your Firebase Web App config values:
+   - `VITE_FIREBASE_API_KEY`
+   - `VITE_FIREBASE_AUTH_DOMAIN`
+   - `VITE_FIREBASE_PROJECT_ID`
+   - `VITE_FIREBASE_STORAGE_BUCKET`
+   - `VITE_FIREBASE_MESSAGING_SENDER_ID`
+   - `VITE_FIREBASE_APP_ID`
+2. In **Firebase Console → Authentication → Sign-in method**, enable **Google** and **Email/Password**.
+3. In **Firebase Console → Authentication → Settings → Authorized domains**, ensure both `localhost` and your live hosting domain (e.g., `harshith59-eng.github.io`) are listed.
+4. Deploy the Firestore security rules:
+   ```bash
+   npx -y firebase-tools@latest deploy --only firestore:rules --project <YOUR_PROJECT_ID>
+   ```
+5. For **GitHub Pages** builds via `.github/workflows/main.yml`, add the six `VITE_FIREBASE_*` values as repository secrets under **GitHub → Settings → Secrets and variables → Actions**.
+
+> `.env` is listed in `.gitignore` and must never be committed.

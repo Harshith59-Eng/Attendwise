@@ -1,0 +1,169 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (must match Firebase Auth request.auth.uid)
+// Fields:
+//   - target: number (required, 1 <= target <= 100) - user's attendance goal %
+//   - schemaVersion: int (required, must equal 1, immutable) - schema version
+//   - email: string (optional, valid email, max 254 chars) - user email
+//   - displayName: string (optional, 0..120 chars) - user display name
+//   - createdAt: timestamp (required on create, == request.time, immutable)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Subcollection: users/{userId}/subjects
+// Document ID: {subjectId} (1..128 chars)
+// Fields:
+//   - name: string (required, 2..60 chars) - subject display name
+//   - code: string (required, 0..16 chars) - optional course code
+//   - conducted: int (required, 0..10000) - total classes conducted
+//   - attended: int (required, 0..conducted) - classes attended
+//   - color: string (required, 4..20 chars, hex color) - accent color
+//   - createdAt: timestamp (required on create, == request.time, immutable)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Note: These rules are a solid prototype enforcing strict owner-only
+// isolation and schema validation. Review and test thoroughly before
+// scaling to a large public audience.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidOptionalEmail(field) {
+      return !(field in request.resource.data) || isValidEmail(request.resource.data[field]);
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidUserDoc(data) {
+      let allowed = ['target', 'schemaVersion', 'email', 'displayName', 'createdAt', 'updatedAt'];
+      let required = ['target', 'schemaVersion', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(required) &&
+             data.target is number &&
+             data.target >= 1 &&
+             data.target <= 100 &&
+             data.schemaVersion is int &&
+             data.schemaVersion == 1 &&
+             isValidOptionalEmail('email') &&
+             isValidOptionalString('displayName', 0, 120) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidSubjectDoc(data) {
+      let allowed = ['name', 'code', 'conducted', 'attended', 'color', 'createdAt', 'updatedAt'];
+      let required = ['name', 'code', 'conducted', 'attended', 'color', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+             hasRequiredFields(required) &&
+             data.name is string &&
+             data.name.size() >= 2 &&
+             data.name.size() <= 60 &&
+             data.code is string &&
+             data.code.size() <= 16 &&
+             data.conducted is int &&
+             data.conducted >= 0 &&
+             data.conducted <= 10000 &&
+             data.attended is int &&
+             data.attended >= 0 &&
+             data.attended <= data.conducted &&
+             data.color is string &&
+             data.color.size() >= 4 &&
+             data.color.size() <= 20 &&
+             data.color.matches("^#[0-9a-fA-F]{3,8}$") &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // Owner-only read (no listing / user enumeration)
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidUserDoc(request.resource.data) &&
+                       request.resource.data.createdAt == request.time &&
+                       request.resource.data.updatedAt == request.time;
+
+      allow update: if isOwner(userId) &&
+                       isValidUserDoc(request.resource.data) &&
+                       request.resource.data.updatedAt == request.time &&
+                       areImmutableFieldsUnchanged(['createdAt', 'schemaVersion']);
+
+      allow delete: if isOwner(userId);
+
+      // User's subjects subcollection
+      match /subjects/{subjectId} {
+        allow read: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         subjectId.size() >= 1 &&
+                         subjectId.size() <= 128 &&
+                         isValidSubjectDoc(request.resource.data) &&
+                         request.resource.data.createdAt == request.time &&
+                         request.resource.data.updatedAt == request.time;
+
+        allow update: if isOwner(userId) &&
+                         subjectId.size() >= 1 &&
+                         subjectId.size() <= 128 &&
+                         isValidSubjectDoc(request.resource.data) &&
+                         request.resource.data.updatedAt == request.time &&
+                         areImmutableFieldsUnchanged(['createdAt']);
+
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Default deny all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

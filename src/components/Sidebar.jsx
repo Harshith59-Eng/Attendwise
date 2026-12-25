@@ -10,6 +10,11 @@ import {
   RotateCcw,
   Menu,
   X,
+  Cloud,
+  CloudOff,
+  LogIn,
+  LogOut,
+  Loader2,
 } from 'lucide-react';
 
 export const NAV_ITEMS = [
@@ -30,6 +35,12 @@ export default function Sidebar({
   setMobileMenuOpen,
   onExport,
   onResetClick,
+  user = null,
+  authLoading = false,
+  syncStatus = 'local',
+  isFirebaseConfigured = false,
+  onSignInClick,
+  onSignOutClick,
 }) {
   const handleSelect = (pageId) => {
     onNavigate(pageId);
@@ -116,30 +127,106 @@ export default function Sidebar({
         })}
       </nav>
 
-      {/* Footer Data Actions */}
-      <div className="p-3 border-t border-white/10 space-y-1.5">
-        <button
-          type="button"
-          onClick={() => {
-            onExport();
-            setMobileMenuOpen(false);
-          }}
-          className="w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 transition cursor-pointer"
-        >
-          <Download className="h-3.5 w-3.5 text-sky-400" />
-          Export Backup (JSON)
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setMobileMenuOpen(false);
-            onResetClick();
-          }}
-          className="w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-xs font-medium text-rose-300 hover:text-rose-200 hover:bg-rose-500/10 transition cursor-pointer"
-        >
-          <RotateCcw className="h-3.5 w-3.5" />
-          Reset All Data
-        </button>
+      {/* Footer Account & Data Actions */}
+      <div className="p-3 border-t border-white/10 space-y-2">
+        {/* Account / Sync Card */}
+        {authLoading ? (
+          <div className="rounded-xl bg-navy-950/70 border border-white/10 px-3 py-2.5 flex items-center gap-2 text-xs text-slate-400">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+            Checking account...
+          </div>
+        ) : user ? (
+          <div className="rounded-xl bg-navy-950/75 border border-emerald-500/20 px-3 py-2.5 space-y-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-500 to-violet-600 text-xs font-bold text-white uppercase">
+                {(user.displayName || user.email || 'U').slice(0, 1)}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-white truncate">
+                  {user.displayName || 'Student Account'}
+                </p>
+                <p className="text-[10px] text-slate-400 truncate">{user.email}</p>
+              </div>
+            </div>
+            <div className="flex items-center justify-between pt-1.5 border-t border-white/5">
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-medium ${
+                  syncStatus === 'error'
+                    ? 'text-rose-300'
+                    : syncStatus === 'syncing'
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                }`}
+              >
+                {syncStatus === 'error' ? (
+                  <CloudOff className="h-3 w-3" />
+                ) : syncStatus === 'syncing' ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Cloud className="h-3 w-3" />
+                )}
+                {syncStatus === 'error'
+                  ? 'Sync issue'
+                  : syncStatus === 'syncing'
+                    ? 'Syncing...'
+                    : 'Cloud synced'}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onSignOutClick?.();
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white transition cursor-pointer"
+              >
+                <LogOut className="h-3 w-3" />
+                Sign out
+              </button>
+            </div>
+          </div>
+        ) : (
+          isFirebaseConfigured && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onSignInClick?.();
+              }}
+              className="w-full flex items-center justify-between gap-2 rounded-xl bg-gradient-to-r from-indigo-600/20 to-blue-600/20 hover:from-indigo-600/35 hover:to-blue-600/35 border border-indigo-400/30 px-3.5 py-2.5 text-xs font-semibold text-indigo-100 transition cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <Cloud className="h-3.5 w-3.5 text-indigo-300" />
+                Sign In to Sync
+              </span>
+              <LogIn className="h-3.5 w-3.5 text-indigo-300" />
+            </button>
+          )
+        )}
+
+        <div className="space-y-1">
+          <button
+            type="button"
+            onClick={() => {
+              onExport();
+              setMobileMenuOpen(false);
+            }}
+            className="w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 transition cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5 text-sky-400" />
+            Export Backup (JSON)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onResetClick();
+            }}
+            className="w-full flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-xs font-medium text-rose-300 hover:text-rose-200 hover:bg-rose-500/10 transition cursor-pointer"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Reset All Data
+          </button>
+        </div>
       </div>
     </div>
   );

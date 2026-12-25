@@ -25,6 +25,10 @@ export default function Alerts({
   onLoadSample,
   onExport,
   onResetClick,
+  isCloudMode = false,
+  userEmail = '',
+  onSignInClick,
+  isFirebaseConfigured = false,
 }) {
   const { enrichedSubjects, overall, counts } = summary;
 
@@ -286,12 +290,25 @@ export default function Alerts({
       {/* Data Persistence Panel */}
       <section className="glass-card rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h2 className="text-sm font-semibold text-white">Local Data &amp; Backup</h2>
+          <h2 className="text-sm font-semibold text-white">
+            {isCloudMode ? 'Cloud Sync & Backup' : 'Local Data & Backup'}
+          </h2>
           <p className="mt-1 text-xs text-slate-400">
-            All attendance data is saved automatically in your browser&apos;s LocalStorage and persists across page refreshes.
+            {isCloudMode
+              ? `Synced automatically to Cloud Firestore for ${userEmail || 'your account'} across devices.`
+              : 'All attendance data is saved automatically in your browser LocalStorage and persists across page refreshes.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          {!isCloudMode && isFirebaseConfigured && onSignInClick && (
+            <button
+              type="button"
+              onClick={onSignInClick}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 px-3.5 py-2 text-xs font-semibold text-indigo-100 transition cursor-pointer"
+            >
+              Sign In to Sync
+            </button>
+          )}
           <button
             type="button"
             onClick={onExport}
